@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Battery Monitor Card — width harness</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --primary-text-color: #e1e1e1;
+    --secondary-text-color: #9b9b9b;
+    --disabled-text-color: #6f6f6f;
+    --divider-color: rgba(225,225,225,0.12);
+    --card-background-color: #1c1c1c;
+    --ha-card-background: #1c1c1c;
+    --primary-color: #03a9f4;
+    --error-color: #db4437;
+    --warning-color: #ffa600;
+    --success-color: #43a047;
+    --ha-card-border-radius: 12px;
+  }
+  body {
+    margin: 0; padding: 16px; background: #111;
+    font-family: Roboto, system-ui, sans-serif; color: var(--primary-text-color);
+  }
+  .frame { margin: 0 0 20px; }
+  .frame > h2 {
+    font: 600 12px/1 Roboto, sans-serif; color: #7fd; margin: 0 0 6px;
+    letter-spacing: .08em; text-transform: uppercase;
+  }
+  .stage { border: 1px dashed #444; }
+  body.shot .stage { border: 0; }
+  .stage > battery-monitor-card { display: block; }
+</style>
+<script src="/tests/icons.js"></script>
+<script src="/tests/fixtures.js"></script>
+<script>
+  /* Minimal stand-ins for the two HA elements the card uses. Layout-accurate,
+     nothing more: the real behaviour is verified on the live dashboard.
+     Both style themselves through their own shadow root - the card puts them
+     inside *its* shadow root, which a document-level stylesheet cannot reach,
+     and an unstyled <svg> there silently inflates to 300x150. */
+  class HaIcon extends HTMLElement {
+    static get observedAttributes() { return ['icon']; }
+    connectedCallback() { this._paint(); }
+    attributeChangedCallback() { this._paint(); }
+    _paint() {
+      const root = this.shadowRoot || this.attachShadow({ mode: 'open' });
+      const d = (window.BM_ICON_PATHS || {})[this.getAttribute('icon')];
+      root.innerHTML =
+        '<style>:host{display:inline-flex;align-items:center;justify-content:center;' +
+        'width:var(--mdc-icon-size,24px);height:var(--mdc-icon-size,24px);flex:0 0 auto}' +
+        'svg{width:100%;height:100%;display:block;fill:currentColor}</style>' +
+        '<svg viewBox="0 0 24 24">' +
+        (d ? '<path d="' + d + '"></path>' : '<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor"/>') +
+        '</svg>';
+    }
+  }
+  customElements.define('ha-icon', HaIcon);
+
+  class HaCard extends HTMLElement {
+    connectedCallback() {
+      const root = this.shadowRoot || this.attachShadow({ mode: 'open' });
+      if (!root.childElementCount) {
+        root.innerHTML =
+          '<style>:host{display:block;background:var(--ha-card-background);' +
+          'border-radius:var(--ha-card-border-radius,12px);' +
+          'border:1px solid var(--divider-color)}</style><slot></slot>';
+      }
+    }
+  }
+  customElements.define('ha-card', HaCard);
+</script>
+<script src="/battery-monitor-card.js"></script>
+</head>
+<body>
+<script>
+  // Every id below comes from tests/fixtures.js - a fictional home.
+  const CONFIG = Object.assign({}, window.BM_CONFIG);
+
+  const q = new URLSearchParams(location.search);
+  const WIDTHS = (q.get('w') || '304,374,500,616,768,1000,1280').split(',').map(Number);
+  if (q.get('sections')) CONFIG.sections = q.get('sections').split(',');
+  if (q.get('theme') === 'light') {
+    document.documentElement.style.colorScheme = 'light';
+    document.documentElement.style.cssText +=
+      ';--primary-text-color:#212121;--secondary-text-color:#727272;--disabled-text-color:#bdbdbd;' +
+      '--divider-color:rgba(0,0,0,.12);--card-background-color:#fff;--ha-card-background:#fff';
+    document.body.style.background = '#f2f4f7';
+  }
+  if (q.get('shot')) {
+    // Published screenshots get no harness chrome around them.
+    document.body.style.padding = '8px';
+    document.body.classList.add('shot');
+  }
+
+  // `?demo=N,N,...` drops synthetic battery devices at the given percentages
+  // into the fixture, so the active appearance can be reviewed on a day when
+  // every real battery happens to be healthy.
+  let HASS = window.BM_FIXTURE;
+  if (q.get('demo')) {
+    const states = Object.assign({}, HASS.states);
+    const entities = Object.assign({}, HASS.entities);
+    const devices = Object.assign({}, HASS.devices);
+    q.get('demo').split(',').forEach((pct, i) => {
+      const eid = 'sensor.demo_' + i + '_battery';
+      const did = 'demodev' + i;
+      states[eid] = { entity_id: eid, state: pct, attributes: { device_class: 'battery', unit_of_measurement: '%', friendly_name: 'Demo ' + i } };
+      entities[eid] = { entity_id: eid, device_id: did, platform: 'demo' };
+      devices[did] = { id: did, name: 'Demo sensor ' + i, area_id: null };
+    });
+    HASS = { states, entities, devices, areas: HASS.areas };
+  }
+
+  // `?mini=1` renders the Critical/Low pair instead, at the same widths, so
+  // both cards are measured by one harness.
+  const MINI = q.get('mini');
+  const MINI_CONFIG = {
+    exclude: CONFIG.exclude,
+    exclude_platforms: CONFIG.exclude_platforms,
+    navigation_path: '/lovelace/0',
+  };
+  // `?zero=show` keeps zero tiles on screen, which is the only way to look at
+  // the grey zero treatment once hiding became the default.
+  if (q.get('zero') === 'show') MINI_CONFIG.hide_when_zero = false;
+
+  for (const w of WIDTHS) {
+    const frame = document.createElement('div');
+    frame.className = 'frame';
+    if (!q.get('shot') || WIDTHS.length > 1) frame.innerHTML = '<h2>' + w + 'px</h2>';
+    const stage = document.createElement('div');
+    stage.className = 'stage';
+    stage.style.width = w + 'px';
+
+    if (MINI) {
+      // `w` is the width of ONE tile here; the pair sits in a sections-style
+      // grid with HA's 8px gap so equal heights get exercised too.
+      frame.innerHTML = (!q.get('shot') || WIDTHS.length > 1) ? '<h2>' + w + 'px each</h2>' : '';
+      stage.style.display = 'grid';
+      stage.style.gridTemplateColumns = 'repeat(2, ' + w + 'px)';
+      stage.style.gap = '8px';
+      stage.style.alignItems = 'stretch';
+      stage.style.width = 'max-content';
+      for (const status of ['critical', 'low']) {
+        const card = document.createElement('battery-monitor-mini-card');
+        card.setConfig(Object.assign({ status }, MINI_CONFIG));
+        card.hass = HASS;
+        stage.appendChild(card);
+      }
+    } else {
+      const card = document.createElement('battery-monitor-card');
+      card.setConfig(CONFIG);
+      card.hass = HASS;
+      stage.appendChild(card);
+    }
+
+    frame.appendChild(stage);
+    document.body.appendChild(frame);
+  }
+
+  // Overflow check: nothing inside a stage may exceed its own width.
+  // setTimeout, not rAF: a browser pane that is not displayed never
+  // composites, and rAF callbacks then simply never run.
+  setTimeout(() => {
+    const bad = [];
+    for (const stage of document.querySelectorAll('.stage')) {
+      for (const el of stage.querySelectorAll('battery-monitor-card, battery-monitor-mini-card')) {
+        // Each card is measured against its own box, which is what "does not
+        // overflow" actually means once two of them share a row.
+        const limit = el.getBoundingClientRect();
+        if (!el.shadowRoot) continue;
+        for (const n of el.shadowRoot.querySelectorAll('*')) {
+          const r = n.getBoundingClientRect();
+          if (r.width && (r.right > limit.right + 0.5 || r.left < limit.left - 0.5)) {
+            bad.push(Math.round(limit.width) + 'px ' + n.className + ' ' + Math.round(r.left) + '..' + Math.round(r.right) + ' vs ' + Math.round(limit.left) + '..' + Math.round(limit.right));
+          }
+        }
+      }
+    }
+    window.BM_OVERFLOW = bad;
+    window.BM_HEIGHTS = [...document.querySelectorAll('.stage')].map(
+      (s) => s.style.width + '=' + Math.ceil(s.getBoundingClientRect().height)
+    );
+    console.log(bad.length ? 'OVERFLOW: ' + bad.join(' | ') : 'no horizontal overflow at any width');
+  }, 60);
+</script>
+</body>
+</html>

@@ -1,0 +1,20 @@
+node_modules/
+*.log
+.DS_Store
+Thumbs.db
+
+# Registry dumps and dashboard snapshots taken from a live Home Assistant.
+# These carry real entity ids, device names and room names — never publish them.
+data/
+backups/
+*.local.js
+*.local.json
+*.local.yaml
+*.local.html
+
+# Working screenshots from the harness. The published ones live in screenshots/.
+shots/
+
+# Local deployment and inspection tooling: these talk to a specific Home
+# Assistant instance and carry its address, so they stay out of the repository.
+tools/

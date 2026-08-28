@@ -1,0 +1,446 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Battery Monitor Card — behaviour tests</title>
+<style>
+  body { background:#111; color:#ddd; font:13px/1.5 ui-monospace, Menlo, Consolas, monospace; padding:16px; }
+  .pass { color:#5cd65c; } .fail { color:#ff6b6b; font-weight:700; }
+  h1 { font-size:15px; } .sum { margin:12px 0; font-weight:700; }
+</style>
+<script src="/tests/icons.js"></script>
+<script src="/tests/fixtures.js"></script>
+<script>
+  class HaIcon extends HTMLElement {
+    static get observedAttributes() { return ['icon']; }
+    connectedCallback() { this._paint(); }
+    attributeChangedCallback() { this._paint(); }
+    _paint() {
+      const root = this.shadowRoot || this.attachShadow({ mode: 'open' });
+      root.innerHTML = '<style>:host{display:inline-flex;width:var(--mdc-icon-size,24px);height:var(--mdc-icon-size,24px)}</style>';
+    }
+  }
+  customElements.define('ha-icon', HaIcon);
+  class HaCard extends HTMLElement {
+    connectedCallback() {
+      const root = this.shadowRoot || this.attachShadow({ mode: 'open' });
+      if (!root.childElementCount) root.innerHTML = '<style>:host{display:block}</style><slot></slot>';
+    }
+  }
+  customElements.define('ha-card', HaCard);
+</script>
+<script src="/battery-monitor-card.js"></script>
+</head>
+<body>
+<h1>Battery Monitor Card — behaviour tests</h1>
+<div id="out"></div>
+<script>
+/**
+ * Synthetic-state tests. The fixture is a real registry dump; each case
+ * replaces one battery sensor's state and asserts where the card puts it.
+ */
+const results = [];
+function check(name, actual, expected) {
+  const ok = JSON.stringify(actual) === JSON.stringify(expected);
+  results.push({ name, ok, actual, expected });
+}
+
+/** Builds a hass whose battery sensors are exactly the given {name: state} map. */
+function makeHass(cases) {
+  const base = window.BM_FIXTURE;
+  const states = {};
+  // Keep the non-battery entities (tablet companions etc.) untouched.
+  for (const id in base.states) {
+    const a = base.states[id].attributes || {};
+    if (id.startsWith('sensor.') && a.device_class === 'battery') continue;
+    states[id] = base.states[id];
+  }
+  const entities = Object.assign({}, base.entities);
+  const devices = Object.assign({}, base.devices);
+  let n = 0;
+  for (const key in cases) {
+    n++;
+    const eid = 'sensor.tc_' + n + '_battery';
+    const did = 'devtc' + n;
+    states[eid] = { entity_id: eid, state: String(cases[key]), attributes: { device_class: 'battery', unit_of_measurement: '%', friendly_name: key + ' Battery' } };
+    entities[eid] = { entity_id: eid, device_id: did, area_id: null, platform: 'test' };
+    devices[did] = { id: did, name: key, name_by_user: null, area_id: null };
+  }
+  return { states, entities, devices, areas: base.areas };
+}
+
+function render(cases, config) {
+  const card = document.createElement('battery-monitor-card');
+  card.setConfig(Object.assign({ type: 'custom:battery-monitor-card' }, config || {}));
+  card.hass = makeHass(cases);
+  document.body.appendChild(card);
+  card.style.display = 'none';
+  return card.shadowRoot;
+}
+
+/* Boundaries of the shipped thresholds: critical <= 8, low <= 18, healthy above. */
+const CASES = {
+  zero: 0, five: 5, eight: 8, nine: 9, thirteen: 13,
+  fourteen: 14, eighteen: 18, nineteen: 19, hundred: 100,
+  unknownState: 'unknown', unavailableState: 'unavailable', textState: 'not-a-number',
+};
+
+const sr = render(CASES);
+const pill = (label) => sr.querySelector([...sr.querySelectorAll('.pill')].findIndex((p) => p.querySelector('.plabel').textContent === label) >= 0 ? '.pill' : '.none') &&
+  [...sr.querySelectorAll('.pill')].find((p) => p.querySelector('.plabel').textContent === label).querySelector('.pnum').textContent;
+
+check('Critical counts 0/5/8 only', pill('Critical'), '3');
+check('Low counts 9..18', pill('Low'), '4');
+check('Healthy counts 19 and 100', pill('Healthy'), '2');
+check('Problems counts unknown/unavailable/non-numeric', pill('Problems'), '3');
+check('Nothing charges without a charging entity', pill('Charging'), '0');
+check('Critical range label follows the threshold', sr.querySelector('.sec-summary .prange').textContent, '0-8%');
+
+const attNames = [...sr.querySelectorAll('.sec-attention .row .rname')].map((n) => n.textContent);
+check('Needs attention holds everything <=18 plus the three problems', attNames.length, 10);
+check('Needs attention is ordered lowest first, problems last', attNames, [
+  'zero', 'five', 'eight', 'nine', 'thirteen', 'fourteen', 'eighteen',
+  'textState', 'unavailableState', 'unknownState',
+]);
+check('19% is not in needs attention', attNames.includes('nineteen'), false);
+
+const bands = {};
+for (const row of sr.querySelectorAll('.sec-all .row')) {
+  bands[row.querySelector('.rname').textContent] = [...row.classList].find((c) => c.startsWith('band-'));
+}
+check('0 is critical', bands.zero, 'band-critical');
+check('8 is critical', bands.eight, 'band-critical');
+check('9 is warn', bands.nine, 'band-warn');
+check('13 is warn', bands.thirteen, 'band-warn');
+check('14 is low', bands.fourteen, 'band-low');
+check('18 is low', bands.eighteen, 'band-low');
+check('19 is neutral', bands.nineteen, 'band-ok');
+check('unavailable is problem', bands.unavailableState, 'band-problem');
+check('non-numeric text is problem', bands.textState, 'band-problem');
+
+const allNames = [...sr.querySelectorAll('.sec-all .row .rname')].map((n) => n.textContent);
+check('All batteries lists problems first, then ascending', allNames, [
+  'textState', 'unavailableState', 'unknownState',
+  'zero', 'five', 'eight', 'nine', 'thirteen', 'fourteen', 'eighteen', 'nineteen', 'hundred',
+]);
+check('Arealess devices are grouped, not dropped', [...sr.querySelectorAll('.sec-areas .areaname')].map((n) => n.textContent), ['Unassigned']);
+check('Unassigned block holds every device', sr.querySelector('.sec-areas .areacount').textContent, '12');
+
+/* Configurable thresholds must move the bands, not just the labels. */
+const sr2 = render(CASES, { thresholds: { critical: 20, warn: 25, low: 50 } });
+const p2 = (label) => [...sr2.querySelectorAll('.pill')].find((p) => p.querySelector('.plabel').textContent === label).querySelector('.pnum').textContent;
+check('critical:20 pulls every reading up to 19 into Critical', p2('Critical'), '8');
+check('low:50 leaves only 100 healthy', p2('Healthy'), '1');
+
+/* Exclusions and hidden entities. */
+const sr3 = render(CASES, { exclude: ['\\.tc_1_battery$', 'tc_2_battery$'] });
+check('exclude patterns drop matching entities', [...sr3.querySelectorAll('.sec-all .row')].length, 10);
+
+/* Devices are deduplicated: two battery sensors on one device -> one row. */
+(function () {
+  const h = makeHass({ solo: 44 });
+  const dup = 'sensor.tc_1_battery_2';
+  h.states[dup] = { entity_id: dup, state: '44', attributes: { device_class: 'battery', unit_of_measurement: '%', friendly_name: 'solo Battery 2' } };
+  h.entities[dup] = { entity_id: dup, device_id: 'devtc1', platform: 'test' };
+  const card = document.createElement('battery-monitor-card');
+  card.setConfig({ type: 'custom:battery-monitor-card' });
+  card.hass = h;
+  document.body.appendChild(card);
+  card.style.display = 'none';
+  check('two battery entities on one device render one row', [...card.shadowRoot.querySelectorAll('.sec-all .row')].length, 1);
+})();
+
+/* Charging detection: plug/battery_charging yes, Z2M level words no. */
+(function () {
+  const h = makeHass({ phone: 12, soil: 40 });
+  const plug = 'binary_sensor.tc_1_plugged_in';
+  h.states[plug] = { entity_id: plug, state: 'on', attributes: { device_class: 'plug' } };
+  h.entities[plug] = { entity_id: plug, device_id: 'devtc1', platform: 'test' };
+  const lvl = 'sensor.tc_2_battery_state';
+  h.states[lvl] = { entity_id: lvl, state: 'medium', attributes: {} };
+  h.entities[lvl] = { entity_id: lvl, device_id: 'devtc2', platform: 'test' };
+  const card = document.createElement('battery-monitor-card');
+  card.setConfig({ type: 'custom:battery-monitor-card' });
+  card.hass = h;
+  document.body.appendChild(card);
+  card.style.display = 'none';
+  const s = card.shadowRoot;
+  const charging = [...s.querySelectorAll('.sec-all .row')].filter((r) => r.classList.contains('is-charging')).map((r) => r.querySelector('.rname').textContent);
+  check('device_class plug means charging', charging, ['phone']);
+  check("Z2M battery_state 'medium' is not charging", charging.includes('soil'), false);
+  check('a charging device still appears in needs attention', [...s.querySelectorAll('.sec-attention .rname')].map((n) => n.textContent), ['phone']);
+  check('but it is marked as charging there', s.querySelector('.sec-attention .row').classList.contains('is-charging'), true);
+})();
+
+/* Stepped icons follow Home Assistant's own ladder. */
+(function () {
+  const h = makeHass({ a: 3, b: 27, c: 100 });
+  const card = document.createElement('battery-monitor-card');
+  card.setConfig({ type: 'custom:battery-monitor-card' });
+  card.hass = h;
+  document.body.appendChild(card);
+  card.style.display = 'none';
+  const icons = {};
+  for (const r of card.shadowRoot.querySelectorAll('.sec-all .row')) icons[r.querySelector('.rname').textContent] = r.querySelector('.ricon').getAttribute('icon');
+  check('3% uses the alert glyph', icons.a, 'mdi:battery-alert-variant-outline');
+  check('27% rounds to battery-30', icons.b, 'mdi:battery-30');
+  check('100% uses the full glyph', icons.c, 'mdi:battery');
+})();
+
+/* ------------------------------------------------------------------ *
+ * Mini card
+ *
+ * Every count is checked against the full card's own summary strip built from
+ * the *same* hass object, so a drift between the two fails here rather than on
+ * the dashboard.
+ * ------------------------------------------------------------------ */
+
+/* Cards are mounted off-screen rather than display:none - they must still lay
+   out for the geometry checks, and `style.display` is what the mini card uses
+   to hide itself, so the harness must not touch it. */
+const stage = document.createElement('div');
+stage.style.cssText = 'position:absolute;left:-10000px;top:0;width:300px';
+document.body.appendChild(stage);
+
+function mount(tag, hass, config) {
+  const card = document.createElement(tag);
+  card.setConfig(Object.assign({ type: 'custom:' + tag }, config || {}));
+  card.hass = hass;
+  stage.appendChild(card);
+  return card;
+}
+const mini = (hass, config) => mount('battery-monitor-mini-card', hass, config);
+const full = (hass, config) => mount('battery-monitor-card', hass, config);
+const tile = (card) => card.shadowRoot.querySelector('.pill');
+const num = (card) => tile(card).querySelector('.pnum').textContent;
+const summaryTiles = (card) => {
+  const out = {};
+  for (const p of card.shadowRoot.querySelectorAll('.sec-summary .pill')) {
+    out[p.querySelector('.plabel').textContent.toLowerCase()] = p.querySelector('.pnum').textContent;
+  }
+  return out;
+};
+
+(function () {
+  const hass = makeHass(CASES);
+  const fullCard = full(hass);
+  const wanted = summaryTiles(fullCard);
+  const crit = mini(hass, { status: 'critical' });
+  const low = mini(hass, { status: 'low' });
+
+  check('mini critical matches the full summary tile', num(crit), wanted.critical);
+  check('mini low matches the full summary tile', num(low), wanted.low);
+  check('mini critical counts only 0-8%', num(crit), '3');
+  check('mini low counts only 9-18%', num(low), '4');
+  check('critical devices are not also counted as low', Number(num(crit)) + Number(num(low)), 7);
+  check('unknown/unavailable/text are in neither', wanted.problems, '3');
+
+  check('mini renders the shared tile markup', !!tile(crit).querySelector('.plabel'), true);
+  check('mini shows the status label', tile(crit).querySelector('.plabel').textContent, 'Critical');
+  check('mini shows the threshold subtext', tile(crit).querySelector('.prange').textContent, '0-8%');
+  check('low subtext starts one above critical', tile(low).querySelector('.prange').textContent, '9-18%');
+  check('mini uses the same icon as the summary tile', tile(crit).querySelector('ha-icon').getAttribute('icon'),
+    fullCard.shadowRoot.querySelector('.sec-summary .pill ha-icon').getAttribute('icon'));
+  check('mini tile is a button, so the whole card is tappable', tile(crit).tagName, 'BUTTON');
+  check('tooltip names the lowest device in the bucket',
+    crit.shadowRoot.querySelector('ha-card').title, '3 critical batteries · lowest: zero 0%');
+})();
+
+/* Zero state: the tile takes itself off the dashboard. */
+(function () {
+  const hass = makeHass({ healthy1: 80, healthy2: 90 });
+  const fullCard = full(hass);
+  const crit = mini(hass, { status: 'critical' });
+  const low = mini(hass, { status: 'low' });
+  check('a zero critical tile hides itself', crit.hidden, true);
+  check('a zero low tile hides itself', low.hidden, true);
+  check('hiding is the attribute hui-card reads to collapse the cell', crit.hasAttribute('hidden'), true);
+  // Without this HA detaches a hidden card and stops feeding it hass, so it
+  // could never come back when a battery goes flat.
+  check('the card opts out of being detached while hidden', crit.connectedWhileHidden, true);
+  check('the count is still computed while hidden', [num(crit), num(low)], ['0', '0']);
+  check('and still matches the full card', [num(crit), num(low)], [summaryTiles(fullCard).critical, summaryTiles(fullCard).low]);
+  check('zero tooltip has no lowest device', crit.shadowRoot.querySelector('ha-card').title, '0 critical batteries');
+
+  // Coming back from zero must un-hide it again.
+  crit.hass = makeHass({ healthy1: 80, flat: 3 });
+  check('a tile reappears when the count rises', crit.hidden, false);
+  check('and shows the new count', num(crit), '1');
+  crit.hass = makeHass({ healthy1: 80, healthy2: 90 });
+  check('and hides again when it drops back to zero', crit.hidden, true);
+})();
+
+/* The editor must never lose a card it cannot see. */
+(function () {
+  const hass = makeHass({ healthy1: 80 });
+  const crit = mini(hass, { status: 'critical' });
+  check('a zero tile is hidden on a normal dashboard', crit.hidden, true);
+  crit.editMode = true;
+  crit.hass = makeHass({ healthy1: 81 });
+  check('but stays visible in the dashboard editor', crit.hidden, false);
+})();
+
+/* hide_when_zero: false keeps the tile, styled as a plain card. */
+(function () {
+  const hass = makeHass({ healthy1: 80 });
+  const crit = mini(hass, { status: 'critical', hide_when_zero: false });
+  check('hide_when_zero: false keeps a zero tile visible', crit.hidden, false);
+  check('a visible zero tile is subdued', tile(crit).classList.contains('is-zero'), true);
+  check('a visible zero tile still shows its count', num(crit), '0');
+
+  // Grey like any other HA card, not the tinted warning fill and not
+  // transparent onto the dashboard background.
+  const cardBg = getComputedStyle(document.documentElement).getPropertyValue('--ha-card-background').trim();
+  const probe = document.createElement('div');
+  probe.style.backgroundColor = cardBg;
+  document.body.appendChild(probe);
+  const expected = getComputedStyle(probe).backgroundColor;
+  probe.remove();
+  check('a zero tile uses the plain card background', getComputedStyle(tile(crit)).backgroundColor, expected);
+
+  const hot = mini(makeHass({ flat: 3 }), { status: 'critical' });
+  check('a non-zero tile does not', getComputedStyle(tile(hot)).backgroundColor !== expected, true);
+})();
+
+/* The full card's summary strip keeps all five tiles, zero or not. */
+(function () {
+  const hass = makeHass({ healthy1: 80 });
+  const fullCard = full(hass);
+  check('the summary strip still shows every band', Object.keys(summaryTiles(fullCard)).length, 5);
+  check('including the zero ones', summaryTiles(fullCard).critical, '0');
+  check('and the full card never hides itself', fullCard.hidden, false);
+})();
+
+/* Non-zero is emphasised. */
+(function () {
+  const crit = mini(makeHass({ flat: 4 }), { status: 'critical' });
+  check('a non-zero tile is not subdued', tile(crit).classList.contains('is-zero'), false);
+  check('a non-zero tile keeps its band colour', tile(crit).classList.contains('band-critical'), true);
+  check('singular wording for one device', crit.shadowRoot.querySelector('ha-card').title, '1 critical battery · lowest: flat 4%');
+})();
+
+/* Custom thresholds must move both cards together. */
+(function () {
+  const hass = makeHass(CASES);
+  const cfg = { thresholds: { critical: 20, warn: 25, low: 50 } };
+  const fullCard = full(hass, cfg);
+  const crit = mini(hass, Object.assign({ status: 'critical' }, cfg));
+  const low = mini(hass, Object.assign({ status: 'low' }, cfg));
+  check('mini follows overridden thresholds', [num(crit), num(low)],
+    [summaryTiles(fullCard).critical, summaryTiles(fullCard).low]);
+  check('overridden subtext follows the thresholds', tile(low).querySelector('.prange').textContent, '21-50%');
+})();
+
+/* exclude_platforms drops a whole integration from both cards. */
+(function () {
+  const hass = makeHass({ sensorA: 4, sensorB: 90 });
+  // Re-badge one device as a companion-app phone.
+  hass.entities['sensor.tc_1_battery'].platform = 'mobile_app';
+  const cfg = { exclude_platforms: ['mobile_app'] };
+  const fullCard = full(hass, cfg);
+  const crit = mini(hass, Object.assign({ status: 'critical' }, cfg));
+  check('exclude_platforms removes the phone from the mini count', num(crit), '0');
+  check('and from the full card too', summaryTiles(fullCard).critical, '0');
+  check('the other device survives', summaryTiles(fullCard).healthy, '1');
+
+  // Same states, no exclusion -> it is counted again, proving the cache keys
+  // on the discovery config rather than serving one card's rows to another.
+  const critAll = mini(hass, { status: 'critical' });
+  check('without the exclusion it counts again', num(critAll), '1');
+})();
+
+/* Exclusions must apply identically, or the counts drift. */
+(function () {
+  const hass = makeHass({ dead: 2, alsoDead: 3, fine: 90 });
+  const cfg = { exclude: ['\\.tc_2_battery$'] };
+  const fullCard = full(hass, cfg);
+  const crit = mini(hass, Object.assign({ status: 'critical' }, cfg));
+  check('mini honours exclude patterns', num(crit), '1');
+  check('and still matches the full card', num(crit), summaryTiles(fullCard).critical);
+})();
+
+/* Deduplication: two battery entities on one device count once, in both. */
+(function () {
+  const hass = makeHass({ solo: 4 });
+  const dup = 'sensor.tc_1_battery_2';
+  hass.states[dup] = { entity_id: dup, state: '4', attributes: { device_class: 'battery', unit_of_measurement: '%', friendly_name: 'solo Battery 2' } };
+  hass.entities[dup] = { entity_id: dup, device_id: 'devtc1', platform: 'test' };
+  const fullCard = full(hass);
+  const crit = mini(hass, { status: 'critical' });
+  check('mini counts one physical device once', num(crit), '1');
+  check('dedup agrees with the full card', num(crit), summaryTiles(fullCard).critical);
+})();
+
+/* The remaining statuses work without any new code. */
+(function () {
+  const hass = makeHass({ a: 12, b: 90 });
+  const plug = 'binary_sensor.tc_1_plugged_in';
+  hass.states[plug] = { entity_id: plug, state: 'on', attributes: { device_class: 'plug' } };
+  hass.entities[plug] = { entity_id: plug, device_id: 'devtc1', platform: 'test' };
+  const fullCard = full(hass);
+  for (const status of ['charging', 'healthy', 'problems']) {
+    const m = mini(hass, { status });
+    check('status ' + status + ' matches the full summary', num(m), summaryTiles(fullCard)[status]);
+  }
+  let threw = false;
+  try { mini(hass, { status: 'nonsense' }); } catch (e) { threw = true; }
+  check('an unknown status is rejected at setConfig', threw, true);
+})();
+
+/* Navigation uses HA's in-app routing, not a page load. */
+(function () {
+  const before = location.pathname + location.search;
+
+  // No path configured -> the tile is inert and does not pretend to be a link.
+  const plain = mini(makeHass({ a: 4 }), { status: 'critical' });
+  let fired = false;
+  plain.addEventListener('location-changed', () => { fired = true; });
+  tile(plain).click();
+  check('a tile with no navigation_path does not navigate', fired, false);
+  check('and is not styled as a link', tile(plain).classList.contains('is-link'), false);
+
+  const card = mini(makeHass({ a: 4 }), { status: 'low', navigation_path: '/lovelace/0' });
+  let got = null;
+  card.addEventListener('location-changed', () => { got = location.pathname; });
+  check('a tile with a path is styled as a link', tile(card).classList.contains('is-link'), true);
+  tile(card).click();
+  check('and navigates there in-app', got, '/lovelace/0');
+  history.replaceState(null, '', before);
+})();
+
+/* One discovery pass per update tick, however many tiles are on the view. */
+(function () {
+  const Base = customElements.get('battery-monitor-mini-card');
+  const hass = makeHass(CASES);
+  const before = Base.discoveryPasses;
+  const cards = [
+    mini(hass, { status: 'critical' }),
+    mini(hass, { status: 'low' }),
+    mini(hass, { status: 'problems' }),
+    full(hass),
+  ];
+  check('four cards all rendered', cards.every((c) => c.shadowRoot.querySelector('.pill')), true);
+  check('four cards on one hass tick cost one discovery pass', Base.discoveryPasses - before, 1);
+
+  // A new hass tick must invalidate the cache and re-render.
+  // Drop the healthy 19% device to 2%, so Critical must go from 3 to 4.
+  const next = makeHass(Object.assign({}, CASES, { nineteen: 2 }));
+  const at = Base.discoveryPasses;
+  for (const c of cards) c.hass = next;
+  check('a state change re-runs discovery exactly once for the group', Base.discoveryPasses - at, 1);
+  check('the count updates live', num(cards[0]), '4');
+})();
+
+const out = document.getElementById('out');
+const failed = results.filter((r) => !r.ok);
+out.innerHTML =
+  '<div class="sum ' + (failed.length ? 'fail' : 'pass') + '">' +
+  (results.length - failed.length) + '/' + results.length + ' passed</div>' +
+  results.map((r) =>
+    '<div class="' + (r.ok ? 'pass' : 'fail') + '">' + (r.ok ? 'PASS ' : 'FAIL ') + r.name +
+    (r.ok ? '' : '<br>&nbsp;&nbsp;got ' + JSON.stringify(r.actual) + '<br>&nbsp;&nbsp;want ' + JSON.stringify(r.expected)) +
+    '</div>').join('');
+window.BM_TESTS = { total: results.length, failed: failed.map((f) => ({ name: f.name, actual: f.actual, expected: f.expected })) };
+</script>
+</body>
+</html>
